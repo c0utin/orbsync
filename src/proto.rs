@@ -1,17 +1,23 @@
-//! Wire protocol: length-prefixed bincode frames over one byte stream.
+//! Wire protocol: frames of `[header len u64][payload len u64][bincode header][payload]`.
+//! File contents travel as the raw payload, so they are never copied through serde.
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 1;
-/// Refuse frames above 4 GiB so a corrupt length cannot exhaust memory.
-const MAX_FRAME: u64 = 4 << 30;
+pub const VERSION: u32 = 2;
+/// Larger files are skipped: the LZ4 block format stores sizes as u32.
+pub const MAX_FILE: u64 = 2 << 30;
+const MAX_HEADER: u64 = 1 << 30;
+const MAX_PAYLOAD: u64 = MAX_FILE + (MAX_FILE >> 6) + 64;
+
+pub type Hash = [u8; 32];
+pub type PeerId = [u8; 16];
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FileMeta {
     /// Path relative to the synced root, `/`-separated.
     pub path: String,
-    pub hash: [u8; 32],
+    pub hash: Hash,
     pub size: u64,
     /// Modification time in nanoseconds since the Unix epoch.
     pub mtime: u64,
@@ -20,44 +26,60 @@ pub struct FileMeta {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Msg {
-    Hello {
+    /// First message each way.
+    Id {
         version: u32,
-        files: Vec<FileMeta>,
+        id: PeerId,
     },
-    /// `data` is LZ4-compressed with its size prepended.
+    /// The sender's files, and `base`: the version of each path it last agreed on with this peer.
+    Hello {
+        files: Vec<FileMeta>,
+        base: Vec<(String, Hash)>,
+    },
+    /// The payload is the LZ4-compressed file. `base` is the version this one replaces.
     Put {
         meta: FileMeta,
-        data: Vec<u8>,
+        base: Option<Hash>,
     },
     Delete {
         path: String,
+        base: Option<Hash>,
+    },
+    Ping,
+    /// The server turned this client away.
+    Bye {
+        reason: String,
     },
 }
 
-pub fn write_msg<W: Write>(w: &mut W, msg: &Msg) -> io::Result<()> {
-    let buf = bincode::serialize(msg).map_err(io::Error::other)?;
-    w.write_all(&(buf.len() as u64).to_le_bytes())?;
-    w.write_all(&buf)
+pub fn write_msg<W: Write>(w: &mut W, msg: &Msg, payload: &[u8]) -> io::Result<()> {
+    let head = bincode::serialize(msg).map_err(io::Error::other)?;
+    w.write_all(&(head.len() as u64).to_le_bytes())?;
+    w.write_all(&(payload.len() as u64).to_le_bytes())?;
+    w.write_all(&head)?;
+    w.write_all(payload)
 }
 
 /// Returns `Ok(None)` when the peer closed the stream cleanly between frames.
-pub fn read_msg<R: Read>(r: &mut R) -> io::Result<Option<Msg>> {
-    let mut len = [0u8; 8];
-    match r.read_exact(&mut len) {
+pub fn read_msg<R: Read>(r: &mut R) -> io::Result<Option<(Msg, Vec<u8>)>> {
+    let mut lens = [0u8; 16];
+    match r.read_exact(&mut lens) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
     }
-    let len = u64::from_le_bytes(len);
-    if len > MAX_FRAME {
+    let head_len = u64::from_le_bytes(lens[..8].try_into().unwrap());
+    let payload_len = u64::from_le_bytes(lens[8..].try_into().unwrap());
+    if head_len > MAX_HEADER || payload_len > MAX_PAYLOAD {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "frame too large",
         ));
     }
-    let mut buf = vec![0u8; len as usize];
-    r.read_exact(&mut buf)?;
-    bincode::deserialize(&buf)
-        .map(Some)
-        .map_err(io::Error::other)
+    let mut head = vec![0u8; head_len as usize];
+    r.read_exact(&mut head)?;
+    let mut payload = vec![0u8; payload_len as usize];
+    r.read_exact(&mut payload)?;
+    let msg = bincode::deserialize(&head).map_err(io::Error::other)?;
+    Ok(Some((msg, payload)))
 }

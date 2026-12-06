@@ -1,20 +1,20 @@
-//! WebSocket transport, so the sync stream can pass through an HTTPS proxy
-//! such as an Amp portal. The engine still sees a plain TCP stream: each
-//! WebSocket is bridged to one end of a loopback socket pair.
+//! WebSocket transport, so the sync stream can pass through an HTTPS proxy such as an
+//! Amp portal. The engine still sees a plain TCP stream: each WebSocket is bridged to one
+//! end of a loopback socket pair, with one task per direction so neither can block the other.
 
-use anyhow::{Context, Result, bail};
-use std::io::{self, Cursor, ErrorKind, Read, Write};
+use anyhow::{Context, Result, anyhow, bail};
+use futures_util::{SinkExt, StreamExt};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
-use tungstenite::client::IntoClientRequest;
-use tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Message, WebSocket};
-
-/// How long a WebSocket read waits before the bridge checks the local side.
-const POLL: Duration = Duration::from_millis(2);
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 
 pub enum Kind {
     Http,
@@ -46,22 +46,25 @@ pub fn classify(s: &TcpStream) -> io::Result<Kind> {
     })
 }
 
+/// Amp's portal proxy sets `X-Amp-Authenticated` on every request it forwards. Requests
+/// from inside the orb bypass the proxy and carry none; they could reach the port directly
+/// anyway. Every value present must carry the exact `collaborator=yes` token.
+fn collaborator(values: &[&str]) -> bool {
+    values
+        .iter()
+        .all(|v| v.split(',').any(|t| t.trim() == "collaborator=yes"))
+}
+
 /// Serves one HTTP connection on the server: a WebSocket upgrade becomes a sync
 /// stream, any other request gets a short status page (this also wakes a paused orb).
 /// Returns the engine's end of the bridged stream.
-pub fn accept(stream: TcpStream, require_amp_auth: bool) -> Result<Option<TcpStream>> {
-    // Read the request head ourselves so plain GETs can be answered without tungstenite.
-    let mut head = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
-    let mut s = &stream;
-    while !head.ends_with(b"\r\n\r\n") {
-        if s.read(&mut byte)? == 0 || head.len() > 64 * 1024 {
-            return Ok(None);
-        }
-        head.push(byte[0]);
-    }
-    let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
-    if !text.contains("upgrade: websocket") {
+pub fn accept(stream: TcpStream, require_collaborator: bool) -> Result<Option<TcpStream>> {
+    let Some((len, head)) = peek_head(&stream)? else {
+        return Ok(None);
+    };
+    if !head.contains("upgrade: websocket") {
+        let mut s = &stream;
+        s.read_exact(&mut vec![0u8; len])?;
         let body = "orbsync is running\n";
         write!(
             s,
@@ -70,33 +73,65 @@ pub fn accept(stream: TcpStream, require_amp_auth: bool) -> Result<Option<TcpStr
         )?;
         return Ok(None);
     }
-    let check = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
-        let auth = req
+    let check = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        let values: Vec<&str> = req
             .headers()
-            .get("x-amp-authenticated")
-            .and_then(|v| v.to_str().ok());
-        // Amp's external portal proxy sets this header on every request. Requests from
-        // inside the orb skip that proxy and carry none; they could reach the port directly anyway.
-        if require_amp_auth && auth.is_some_and(|v| !v.contains("collaborator=yes")) {
-            eprintln!("orbsync: refused websocket (x-amp-authenticated: {auth:?})");
-            let mut e = ErrorResponse::new(Some("only the orb's owner can sync".into()));
-            *e.status_mut() = tungstenite::http::StatusCode::FORBIDDEN;
+            .get_all("x-amp-authenticated")
+            .iter()
+            .map(|v| v.to_str().unwrap_or(""))
+            .collect();
+        if require_collaborator && !collaborator(&values) {
+            eprintln!("orbsync: refused a websocket from a non-collaborator ({values:?})");
+            let mut e = ErrorResponse::new(Some(
+                "only collaborators on the orb's thread can sync".into(),
+            ));
+            *e.status_mut() = StatusCode::FORBIDDEN;
             return Err(e);
         }
         Ok(resp)
     };
-    let replay = Replay {
-        head: Cursor::new(head),
-        stream: stream.try_clone()?,
-    };
-    let ws = tungstenite::accept_hdr(replay, check)
-        .map_err(|e| anyhow::anyhow!("websocket handshake: {e}"))?;
-    stream.set_read_timeout(Some(POLL))?;
-    Ok(Some(spawn_bridge(ws)?))
+    let (engine, bridge) = socket_pair()?;
+    thread::spawn(move || {
+        let res = runtime().and_then(|rt| {
+            rt.block_on(async move {
+                stream.set_nonblocking(true)?;
+                let tcp = tokio::net::TcpStream::from_std(stream)?;
+                tcp.set_nodelay(true)?;
+                let ws = tokio_tungstenite::accept_hdr_async(tcp, check)
+                    .await
+                    .map_err(|e| anyhow!("websocket handshake: {e}"))?;
+                pump(ws, bridge).await
+            })
+        });
+        if let Err(e) = res {
+            eprintln!("orbsync: websocket: {e:#}");
+        }
+    });
+    Ok(Some(engine))
 }
 
-/// Connects to `orbsync serve` behind an Amp portal, signing in with the local
-/// `amp` CLI. Returns the engine's end of the bridged stream.
+/// Connects to `orbsync serve` at a `ws://` or `wss://` URL. Returns the engine's end.
+pub fn connect(url: &str, cookie: Option<&str>) -> Result<TcpStream> {
+    let mut req = url.into_client_request()?;
+    if let Some(c) = cookie.filter(|c| !c.is_empty()) {
+        req.headers_mut().insert("cookie", c.parse()?);
+    }
+    let rt = runtime()?;
+    let (ws, _) = rt
+        .block_on(tokio_tungstenite::connect_async_with_config(
+            req, None, true,
+        ))
+        .map_err(|e| anyhow!("connect {url}: {e}"))?;
+    let (engine, bridge) = socket_pair()?;
+    thread::spawn(move || {
+        if let Err(e) = rt.block_on(pump(ws, bridge)) {
+            eprintln!("orbsync: websocket: {e:#}");
+        }
+    });
+    Ok(engine)
+}
+
+/// Connects to `orbsync serve` behind an Amp portal, signing in with the local `amp` CLI.
 pub fn connect_portal(portal: &str) -> Result<TcpStream> {
     let portal = portal.trim_end_matches('/');
     let out = Command::new("amp")
@@ -115,7 +150,6 @@ pub fn connect_portal(portal: &str) -> Result<TcpStream> {
         .context("amp portal login-url printed no URL")?
         .to_owned();
 
-    // Fetching the single-use login URL sets the portal session cookie.
     // Trust the OS certificate store, like a browser (and like proxies that add their own CA).
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -126,6 +160,7 @@ pub fn connect_portal(portal: &str) -> Result<TcpStream> {
         .http_status_as_error(false)
         .build()
         .into();
+    // Fetching the single-use login URL sets the portal session cookie.
     let resp = agent.get(&login).call().context("sign in to portal")?;
     let cookie = resp
         .headers()
@@ -135,112 +170,89 @@ pub fn connect_portal(portal: &str) -> Result<TcpStream> {
         .collect::<Vec<_>>()
         .join("; ");
     // No cookie means the portal let us in without one (as it does from inside the orb);
-    // if it really needs one, the WebSocket handshake below fails with a clear status.
+    // if it really needs one, the WebSocket handshake fails with a clear status.
     // A plain page load wakes a paused orb; a WebSocket alone would not.
     let _ = agent.get(portal).header("cookie", &cookie).call();
+    let host = portal
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    connect(&format!("wss://{host}/"), Some(&cookie))
+}
 
-    let ws_url = format!(
-        "wss://{}/",
-        portal
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-    );
-    let mut req = ws_url.into_client_request()?;
-    if !cookie.is_empty() {
-        req.headers_mut().insert("cookie", cookie.parse()?);
-    }
-    let (ws, resp) =
-        tungstenite::connect(req).map_err(|e| anyhow::anyhow!("connect {portal}: {e}"))?;
-    if resp.status() != tungstenite::http::StatusCode::SWITCHING_PROTOCOLS {
-        bail!("portal answered {}", resp.status());
-    }
-    let tcp = match ws.get_ref() {
-        MaybeTlsStream::Plain(s) => s,
-        MaybeTlsStream::Rustls(s) => s.get_ref(),
-        _ => bail!("unsupported TLS stream"),
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?)
+}
+
+/// Reads ahead, without consuming, until the HTTP request head is complete.
+/// Returns its length in bytes and its text in lowercase.
+fn peek_head(s: &TcpStream) -> io::Result<Option<(usize, String)>> {
+    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut buf = vec![0u8; 16 << 10];
+    let end = Instant::now() + Duration::from_secs(10);
+    let res = loop {
+        let n = s.peek(&mut buf)?;
+        if let Some(i) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+            let text = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+            break Some((i + 4, text));
+        }
+        if n == 0 || n == buf.len() || Instant::now() > end {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(1));
     };
-    tcp.set_nodelay(true)?;
-    tcp.set_read_timeout(Some(POLL))?;
-    spawn_bridge(ws)
+    s.set_read_timeout(None)?;
+    Ok(res)
 }
 
-/// Pumps bytes between `ws` and a fresh loopback pair, and returns the other end.
-fn spawn_bridge<S: Read + Write + Send + 'static>(mut ws: WebSocket<S>) -> Result<TcpStream> {
+/// A connected loopback pair: (engine end, bridge end).
+fn socket_pair() -> io::Result<(TcpStream, TcpStream)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    let engine_end = TcpStream::connect(listener.local_addr()?)?;
-    let (mut local, _) = listener.accept()?;
-    local.set_nodelay(true)?;
+    let engine = TcpStream::connect(listener.local_addr()?)?;
+    loop {
+        // Only accept our own connection, not another local process that raced to the port.
+        let (bridge, from) = listener.accept()?;
+        if from == engine.local_addr()? {
+            engine.set_nodelay(true)?;
+            bridge.set_nodelay(true)?;
+            return Ok((engine, bridge));
+        }
+    }
+}
+
+/// Moves bytes both ways between `ws` and the local socket until either side ends.
+async fn pump<S>(ws: WebSocketStream<S>, local: TcpStream) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     local.set_nonblocking(true)?;
-    thread::spawn(move || {
-        let mut buf = vec![0u8; 1 << 20];
-        let res = (|| -> Result<()> {
-            loop {
-                // Peer → engine. Reads time out after POLL so the local side is serviced too.
-                match ws.read() {
-                    Ok(Message::Binary(d)) => write_all_blocking(&mut local, &d)?,
-                    Ok(Message::Close(_)) => return Ok(()),
-                    Ok(_) => {}
-                    Err(tungstenite::Error::Io(e))
-                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                    Err(e) => return Err(e.into()),
-                }
-                // Engine → peer: drain everything queued without blocking.
-                loop {
-                    match local.read(&mut buf) {
-                        Ok(0) => {
-                            let _ = ws.close(None);
-                            let _ = ws.flush();
-                            return Ok(());
-                        }
-                        Ok(n) => ws.send(Message::binary(buf[..n].to_vec()))?,
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(e.into()),
-                    }
-                }
+    let (mut lr, mut lw) = tokio::net::TcpStream::from_std(local)?.into_split();
+    let (mut tx, mut rx) = ws.split();
+    let up = async move {
+        let mut buf = vec![0u8; 256 << 10];
+        loop {
+            let n = lr.read(&mut buf).await?;
+            if n == 0 {
+                let _ = tx.send(Message::Close(None)).await;
+                return anyhow::Ok(());
             }
-        })();
-        if let Err(e) = res {
-            eprintln!("orbsync: websocket: {e}");
+            tx.send(Message::binary(buf[..n].to_vec())).await?;
         }
-        let _ = local.shutdown(std::net::Shutdown::Both);
-    });
-    Ok(engine_end)
-}
-
-fn write_all_blocking(s: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {
-    while !data.is_empty() {
-        match s.write(data) {
-            Ok(0) => return Err(ErrorKind::WriteZero.into()),
-            Ok(n) => data = &data[n..],
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_micros(200))
+    };
+    let down = async move {
+        while let Some(m) = rx.next().await {
+            match m? {
+                Message::Binary(d) => lw.write_all(&d).await?,
+                Message::Close(_) => break,
+                _ => {}
             }
-            Err(e) => return Err(e),
         }
-    }
-    Ok(())
-}
-
-/// Replays the already-read request head to the handshake, then reads the socket.
-struct Replay {
-    head: Cursor<Vec<u8>>,
-    stream: TcpStream,
-}
-
-impl Read for Replay {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.head.read(buf)? {
-            0 => self.stream.read(buf),
-            n => Ok(n),
-        }
-    }
-}
-
-impl Write for Replay {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        let _ = lw.shutdown().await;
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        r = up => r,
+        r = down => r,
     }
 }

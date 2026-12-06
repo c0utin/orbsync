@@ -13,11 +13,11 @@ orbsync connect ══ wss:// private Amp portal (your Amp login) ══► orbs
 ## Why it's fast
 
 - **Native file watching**: inotify on Linux, FSEvents on macOS. A 15 ms debounce merges bursts of saves.
-- **Skips unchanged files cheaply**: a file is re-read only when its size or mtime changed, and sent only when its [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) hash changed.
-- **LZ4 compression** on the wire. Writes are atomic (temp file + rename), so readers never see half a file.
+- **Skips unchanged files cheaply**: while connected, a file is re-read only when its size, mtime or ctime changed, and sent only when its [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) hash changed. Each connect re-hashes the tree once, streaming files through the hasher.
+- **LZ4 compression** on the wire, with file data kept out of the serializer. Received files are written atomically (temp file + rename), so readers never see half of a received file.
 - **No echo loops**: a file received from the peer is recorded before it is written, so the watcher event it causes is dropped.
 - **Parallel initial scan** on all cores, reusing ripgrep's directory walker. `.gitignore` and `.orbsyncignore` rules apply, and `.git/` is never synced.
-- **Lightweight design**: plain threads, no async runtime, one TCP stream with length-prefixed frames.
+- **Lightweight design**: plain threads and one TCP stream with length-prefixed frames. The send queue is capped at 64 MiB of file data. The WebSocket bridge runs one task per direction, so heavy traffic both ways never stalls.
 
 Measured through a real Amp portal: one edit lands in ~20 ms, and a 100 MB file transfers in 0.75 s.
 
@@ -42,10 +42,11 @@ That's it. Nothing else to install, no VPN, no open ports.
 
 ### How access works
 
-- The portal is private: only you, signed in to Amp, can reach it.
+- The portal is private to the thread: you, and anyone who can contribute to the thread if you make it multiplayer.
 - `orbsync connect` signs in with `amp portal login-url`, the same way your browser does, and then opens a WebSocket through the portal.
-- `orbsync serve` also refuses any portal connection that Amp does not mark as the orb's owner, so it stays closed even if the portal is made public.
-- It reconnects by itself after sleep or network drops, and wakes the orb if it was paused.
+- `orbsync serve` also refuses any portal connection that Amp does not mark as a collaborator on the thread, so it stays closed to everyone else even if the portal is made public. (`--allow-any-websocket` turns this check off; with a public portal, anyone with the link could then read and write the directory.)
+- One machine syncs at a time. The same machine reconnecting replaces its old connection; a different machine or directory is refused until the first one disconnects.
+- It reconnects by itself after sleep or network drops, notices a dead connection within 30 seconds, and wakes the orb if it was paused. Amp may close portal connections when it deploys; orbsync just reconnects.
 - While connected, the orb stays awake, so it keeps billing.
 
 ### Other transports
@@ -55,13 +56,23 @@ That's it. Nothing else to install, no VPN, no open ports.
 
 ## How conflicts resolve
 
-- **On connect:** a file that exists on only one side is copied to the other. If both sides have a different version, the one with the newer mtime wins.
-- **While connected:** the last write wins.
+Each side remembers the last version of every file the two sides agreed on (in `~/.local/state/orbsync`, outside the synced directory). That is how orbsync tells "changed here" from "changed on both sides", even across disconnects:
 
-## Limits (v1)
+- A file changed or deleted on one side only, while connected or not, gets the same change on the other side.
+- A file changed on both sides is a conflict. The orb's version stays, and the other version is kept next to it on both sides as `name.orbsync-conflict-<hash>.ext`. Nothing is overwritten unseen.
+- A file deleted on one side and edited on the other is kept: an edit beats a delete.
 
-- Symlinks and empty directories are not synced.
-- Deletes made while disconnected are not propagated; the file comes back from the other side.
+On the very first connect nothing is agreed yet, so every file that differs between the two sides is a conflict.
+
+## Safety
+
+The other side can only write inside the synced directory. orbsync refuses incoming paths that are absolute, contain `..`, go through a symlink, or point into `.git` (in any letter case).
+
+## Limits
+
+- Symlinks, empty directories and permission-only changes (`chmod`) are not synced.
+- Files over 2 GiB are skipped, with a log line.
+- Only the root `.gitignore` and `.orbsyncignore` are read; `.gitignore` files in subdirectories are not.
 - A changed file is resent whole (compressed). Block-level deltas are on the roadmap.
 - Editors sync what they write to disk. Turn on auto-save for keystroke-level sync.
 

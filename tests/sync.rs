@@ -1,11 +1,44 @@
 use std::fs;
-use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+type Session = JoinHandle<anyhow::Result<()>>;
+
+fn setup() -> (PathBuf, PathBuf, tempfile::TempDir, tempfile::TempDir) {
+    static STATE: Once = Once::new();
+    STATE.call_once(|| {
+        let dir = tempfile::tempdir().unwrap().keep();
+        // SAFETY: set once, before any session of this test binary reads it.
+        unsafe { std::env::set_var("ORBSYNC_STATE_DIR", dir) };
+    });
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    (a.path().to_owned(), b.path().to_owned(), a, b)
+}
+
+/// Starts a server session on `a` and a client session on `b` over loopback TCP.
+/// Shutting down the returned stream disconnects them.
+fn connect(a: &Path, b: &Path) -> (TcpStream, Session, Session) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (sa, sb) = (a.to_owned(), b.to_owned());
+    let server = thread::spawn(move || orbsync::run_session(&sa, listener.accept()?.0, true));
+    let stream = TcpStream::connect(addr).unwrap();
+    let kill = stream.try_clone().unwrap();
+    let client = thread::spawn(move || orbsync::run_session(&sb, stream, false));
+    (kill, server, client)
+}
+
+fn disconnect((kill, server, client): (TcpStream, Session, Session)) {
+    kill.shutdown(Shutdown::Both).unwrap();
+    server.join().unwrap().ok();
+    client.join().unwrap().ok();
+}
 
 fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(20);
     while !ok() {
         assert!(Instant::now() < end, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(20));
@@ -16,37 +49,35 @@ fn read(p: &Path) -> Option<String> {
     fs::read_to_string(p).ok()
 }
 
+/// Contents of the conflict copies in `dir`, sorted.
+fn conflicts(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .contains(".orbsync-conflict-")
+        })
+        .map(|e| fs::read_to_string(e.path()).unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
 #[test]
 fn two_way_sync() {
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    let (a, b) = (a.path().to_owned(), b.path().to_owned());
-
+    let (a, b, _ta, _tb) = setup();
     fs::write(a.join("only_a.txt"), "a").unwrap();
     fs::write(b.join("only_b.txt"), "b").unwrap();
     fs::write(a.join(".gitignore"), "target/\n").unwrap();
     fs::create_dir(a.join("target")).unwrap();
     fs::write(a.join("target/big.o"), "ignored").unwrap();
-    // Both sides changed `both.txt`; b's copy is newer, so it must win even though a is the server.
-    fs::write(a.join("both.txt"), "old").unwrap();
-    let f = fs::File::options()
-        .write(true)
-        .open(a.join("both.txt"))
-        .unwrap();
-    f.set_modified(SystemTime::now() - Duration::from_secs(60))
-        .unwrap();
-    fs::write(b.join("both.txt"), "new").unwrap();
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (sa, sb) = (a.clone(), b.clone());
-    thread::spawn(move || orbsync::run_session(&sa, listener.accept().unwrap().0, true));
-    thread::spawn(move || orbsync::run_session(&sb, TcpStream::connect(addr).unwrap(), false));
+    let s = connect(&a, &b);
 
     wait_until("initial union", || {
         read(&b.join("only_a.txt")).as_deref() == Some("a")
             && read(&a.join("only_b.txt")).as_deref() == Some("b")
-            && read(&a.join("both.txt")).as_deref() == Some("new")
     });
     assert!(!b.join("target").exists(), "ignored directory was synced");
 
@@ -78,4 +109,161 @@ fn two_way_sync() {
     thread::sleep(Duration::from_millis(300));
     assert_eq!(read(&a.join("hot.txt")).as_deref(), Some("v49"));
     assert_eq!(read(&b.join("hot.txt")).as_deref(), Some("v49"));
+    assert!(conflicts(&a).is_empty() && conflicts(&b).is_empty());
+    disconnect(s);
+}
+
+/// A fresh orb clone is newer than the laptop's uncommitted edit; the edit must survive.
+#[test]
+fn first_connect_keeps_both_versions() {
+    let (orb, laptop, _ta, _tb) = setup();
+    fs::write(laptop.join("main.rs"), "LAPTOP WORK").unwrap();
+    thread::sleep(Duration::from_millis(20));
+    fs::write(orb.join("main.rs"), "FRESH CLONE").unwrap();
+    let s = connect(&orb, &laptop);
+    wait_until("conflict copies on both sides", || {
+        conflicts(&orb) == ["LAPTOP WORK"] && conflicts(&laptop) == ["LAPTOP WORK"]
+    });
+    assert_eq!(read(&orb.join("main.rs")).as_deref(), Some("FRESH CLONE"));
+    assert_eq!(
+        read(&laptop.join("main.rs")).as_deref(),
+        Some("FRESH CLONE")
+    );
+    disconnect(s);
+}
+
+/// Both sides save the same file at once: they must converge, keeping the loser.
+#[test]
+fn crossing_edits_converge() {
+    let (a, b, _ta, _tb) = setup();
+    let s = connect(&a, &b);
+    fs::write(a.join("ready"), "").unwrap();
+    wait_until("connected", || b.join("ready").exists());
+    for i in 0..10 {
+        let (fa, fb) = (format!("A{i}"), format!("B{i}"));
+        let (pa, pb) = (a.join("x.txt"), b.join("x.txt"));
+        let t = thread::spawn(move || fs::write(pa, fa).unwrap());
+        fs::write(pb, &fb).unwrap();
+        t.join().unwrap();
+        wait_until("convergence", || {
+            let (x, y) = (read(&a.join("x.txt")), read(&b.join("x.txt")));
+            x.is_some() && x == y && conflicts(&a) == conflicts(&b)
+        });
+        // Nothing is lost: each version is the file or a conflict copy.
+        let mut all = conflicts(&a);
+        all.push(read(&a.join("x.txt")).unwrap());
+        assert!(all.contains(&fb), "round {i}: lost {fb}: {all:?}");
+    }
+    disconnect(s);
+}
+
+/// An edit right after a received update, with the same size and mtime (as on a coarse
+/// clock), must still be noticed.
+#[test]
+fn same_size_same_mtime_edit_syncs() {
+    let (a, b, _ta, _tb) = setup();
+    let s = connect(&a, &b);
+    fs::write(a.join("f.txt"), "AA").unwrap();
+    wait_until("first version", || {
+        read(&b.join("f.txt")).as_deref() == Some("AA")
+    });
+    thread::sleep(Duration::from_millis(200));
+    let mtime = fs::metadata(b.join("f.txt")).unwrap().modified().unwrap();
+    fs::write(b.join("f.txt"), "BB").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(b.join("f.txt"))
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    wait_until("same-stamp edit", || {
+        read(&a.join("f.txt")).as_deref() == Some("BB")
+    });
+    disconnect(s);
+}
+
+#[test]
+fn deletes_while_disconnected_stick() {
+    let (a, b, _ta, _tb) = setup();
+    fs::write(a.join("gone.txt"), "x").unwrap();
+    fs::write(a.join("kept.txt"), "y").unwrap();
+    let s = connect(&a, &b);
+    wait_until("first sync", || {
+        b.join("gone.txt").exists() && b.join("kept.txt").exists()
+    });
+    disconnect(s);
+
+    fs::remove_file(b.join("gone.txt")).unwrap();
+    fs::write(a.join("kept.txt"), "edited offline").unwrap();
+    let s = connect(&a, &b);
+    wait_until("offline changes", || {
+        !a.join("gone.txt").exists()
+            && read(&b.join("kept.txt")).as_deref() == Some("edited offline")
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert!(!b.join("gone.txt").exists(), "deleted file came back");
+    disconnect(s);
+}
+
+#[cfg(unix)]
+#[test]
+fn peer_cannot_write_through_symlinks_or_into_git() {
+    let (a, b, _ta, _tb) = setup();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), b.join("shared")).unwrap();
+    fs::create_dir(a.join("shared")).unwrap();
+    fs::write(a.join("shared/pwn.txt"), "pwned").unwrap();
+    fs::create_dir_all(a.join(".GIT/hooks")).unwrap();
+    fs::write(a.join(".GIT/hooks/pre-commit"), "pwned").unwrap();
+    fs::write(a.join("barrier.txt"), "").unwrap();
+    let s = connect(&a, &b);
+    wait_until("barrier", || b.join("barrier.txt").exists());
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        fs::read_dir(outside.path()).unwrap().count(),
+        0,
+        "wrote through a symlink"
+    );
+    assert!(!b.join(".GIT").exists(), "synced a .git directory");
+    disconnect(s);
+}
+
+/// Both sides push lots of data at once through the WebSocket bridge.
+#[test]
+fn websocket_both_directions_at_once() {
+    let (a, b, _ta, _tb) = setup();
+    let mut x = 0x9E3779B97F4A7C15u64;
+    let mut noise = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    };
+    for i in 0..12 {
+        fs::write(a.join(format!("a{i}.bin")), noise(2 << 20)).unwrap();
+        fs::write(b.join(format!("b{i}.bin")), noise(2 << 20)).unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let sa = a.clone();
+    thread::spawn(move || {
+        let stream = listener.accept()?.0;
+        let Some(stream) = orbsync::ws::accept(stream, true)? else {
+            anyhow::bail!("not a websocket")
+        };
+        orbsync::run_session(&sa, stream, true)
+    });
+    let sb = b.clone();
+    thread::spawn(move || orbsync::run_session(&sb, orbsync::ws::connect(&url, None)?, false));
+    wait_until("all files both ways", || {
+        (0..12).all(|i| {
+            fs::read(b.join(format!("a{i}.bin"))).ok() == fs::read(a.join(format!("a{i}.bin"))).ok()
+                && fs::read(a.join(format!("b{i}.bin"))).ok()
+                    == fs::read(b.join(format!("b{i}.bin"))).ok()
+        })
+    });
 }

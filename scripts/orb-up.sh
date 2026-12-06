@@ -1,6 +1,6 @@
 #!/bin/sh
 # Start orbsync inside your Amp orb and print the command to run on your machine.
-# Run once; safe to run again.
+# Run once; run again to upgrade or restart.
 #
 #   curl -fsSL https://raw.githubusercontent.com/c0utin/orbsync/main/scripts/orb-up.sh | sh -s -- ~/workspace/repo
 set -eu
@@ -12,16 +12,26 @@ export PATH="$HOME/.cargo/bin:$PATH"
 mkdir -p "$STATE"
 
 command -v cargo >/dev/null || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
-command -v orbsync >/dev/null || cargo install --locked --git https://github.com/c0utin/orbsync
-BIN=$(command -v orbsync)
+# Installs, or upgrades when main has moved on (a no-op when it has not).
+[ -n "${ORBSYNC_BIN:-}" ] || cargo install --locked --git https://github.com/c0utin/orbsync
+BIN=${ORBSYNC_BIN:-$(command -v orbsync)}
 
-# A supervised service survives orb pause/resume. Its portal is private: only you
-# (signed in to Amp) can reach it. Run from $STATE so the portal manifest stays
-# out of the synced directory.
+# Single-quote for the service's shell, escaping any single quotes inside.
+q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
+
+# A supervised service survives orb pause/resume. Its portal is private to the thread.
+# Run from $STATE so the portal manifest stays out of the synced directory.
 cd "$STATE"
-URL=$(amp orb service start orbsync --port "$PORT" --portal --title orbsync \
+amp orb service stop orbsync >/dev/null 2>&1 || true
+OUT=$(amp orb service start orbsync --port "$PORT" --portal --title orbsync \
     --description "orbsync: sync endpoint for $DIR" \
-    --command "'$BIN' serve '$DIR' --bind 127.0.0.1:$PORT" | grep -o 'https://[^ ]*' | tail -1)
+    --command "$(q "$BIN") serve $(q "$DIR") --bind 127.0.0.1:$PORT")
+URL=$(printf '%s\n' "$OUT" | grep -o 'https://[^ ]*' | tail -1)
+if [ -z "$URL" ]; then
+    printf '%s\n' "$OUT" >&2
+    echo "orbsync: could not start the service or get its portal URL" >&2
+    exit 1
+fi
 
 cat <<EOF
 orbsync is serving $DIR
