@@ -1,12 +1,14 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use std::net::{TcpListener, TcpStream};
+use orbsync::ws;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-/// Real-time two-way directory sync between your machine and a remote box, tunneled over Rex.
+/// Real-time two-way directory sync between your machine and a remote box (an Amp orb).
 #[derive(Parser)]
 #[command(version)]
 enum Cli {
@@ -14,28 +16,34 @@ enum Cli {
     Serve {
         #[arg(default_value = ".")]
         dir: PathBuf,
-        /// Address to listen on. Keep it on loopback: Rex is the way in.
+        /// Address to listen on. Keep it on loopback: the portal or tunnel is the way in.
         #[arg(long, default_value = "127.0.0.1:7878")]
         bind: String,
+        /// Accept WebSocket clients that the Amp portal did not mark as the orb's owner.
+        #[arg(long)]
+        allow_any_websocket: bool,
     },
     /// Run on your machine: sync DIR with the remote box, reconnecting forever.
     Connect {
         #[arg(default_value = ".")]
         dir: PathBuf,
-        /// Rex server to tunnel through (a `rex -S` value such as a host label,
-        /// tailnet name or ssh:// address). Without it, connect to --addr directly.
+        /// Amp portal URL of `orbsync serve` (https://….onamp.dev). Signs in with your `amp` CLI.
+        #[arg(long, conflicts_with_all = ["rex", "addr"])]
+        portal: Option<String>,
+        /// Rex server to tunnel through (a `rex -S` value such as a host label
+        /// or ssh:// address).
         #[arg(long)]
         rex: Option<String>,
-        /// Port orbsync serve listens on, on the remote box.
+        /// Port orbsync serve listens on, on the remote box (with --rex).
         #[arg(long, default_value_t = 7878)]
         port: u16,
         /// Local end of the Rex tunnel (defaults to --port).
         #[arg(long)]
         local_port: Option<u16>,
-        /// Rex session on the remote box that runs `orbsync serve` and holds the tunnel.
+        /// Rex session on the remote box that holds the tunnel.
         #[arg(long, default_value = "orbsync")]
         session: String,
-        /// Connect straight to this address instead of using Rex.
+        /// Connect straight to this address (for example through `ssh -L`).
         #[arg(long, conflicts_with = "rex")]
         addr: Option<String>,
     },
@@ -43,21 +51,43 @@ enum Cli {
 
 fn main() -> Result<()> {
     match Cli::parse() {
-        Cli::Serve { dir, bind } => {
+        Cli::Serve {
+            dir,
+            bind,
+            allow_any_websocket,
+        } => {
             let listener = TcpListener::bind(&bind).with_context(|| format!("listen on {bind}"))?;
             eprintln!("orbsync: serving {} on {bind}", dir.display());
+            // One sync session at a time: a new one (say, after the laptop slept) replaces the old.
+            let current: Arc<Mutex<Option<TcpStream>>> = Arc::default();
             for stream in listener.incoming() {
-                let stream = stream?;
-                eprintln!("orbsync: peer {} connected", stream.peer_addr()?);
-                if let Err(e) = orbsync::run_session(&dir, stream, true) {
-                    eprintln!("orbsync: session ended: {e:#}");
-                }
-                eprintln!("orbsync: peer disconnected");
+                let (stream, dir, current) = (stream?, dir.clone(), current.clone());
+                thread::spawn(move || {
+                    let res = (|| -> Result<()> {
+                        let stream = match ws::classify(&stream)? {
+                            ws::Kind::Raw => stream,
+                            ws::Kind::Junk => return Ok(()),
+                            ws::Kind::Http => match ws::accept(stream, !allow_any_websocket)? {
+                                Some(s) => s,
+                                None => return Ok(()), // a plain page load
+                            },
+                        };
+                        if let Some(old) = current.lock().unwrap().replace(stream.try_clone()?) {
+                            let _ = old.shutdown(Shutdown::Both);
+                        }
+                        eprintln!("orbsync: peer connected");
+                        orbsync::run_session(&dir, stream, true)
+                    })();
+                    if let Err(e) = res {
+                        eprintln!("orbsync: {e:#}");
+                    }
+                });
             }
             Ok(())
         }
         Cli::Connect {
             dir,
+            portal,
             rex,
             port,
             local_port,
@@ -76,7 +106,11 @@ fn main() -> Result<()> {
             let mut backoff = Duration::from_millis(100);
             loop {
                 tunnel.ensure()?;
-                match TcpStream::connect(&addr) {
+                let stream = match &portal {
+                    Some(url) => ws::connect_portal(url),
+                    None => TcpStream::connect(&addr).map_err(Into::into),
+                };
+                match stream {
                     Ok(stream) => {
                         backoff = Duration::from_millis(100);
                         match orbsync::run_session(&dir, stream, false) {
@@ -84,7 +118,16 @@ fn main() -> Result<()> {
                             Err(e) => eprintln!("orbsync: {e:#}, reconnecting"),
                         }
                     }
-                    Err(_) => backoff = (backoff * 2).min(Duration::from_secs(2)),
+                    Err(e) => {
+                        if portal.is_some() {
+                            eprintln!("orbsync: {e:#}");
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(if portal.is_some() {
+                            10
+                        } else {
+                            2
+                        }));
+                    }
                 }
                 thread::sleep(backoff);
             }
@@ -111,7 +154,7 @@ impl Tunnel {
             match c.try_wait()? {
                 None => return Ok(()),
                 Some(s) if s.code() == Some(3) => eprintln!(
-                    "orbsync: Rex session {:?} not found on {server}; start the server with scripts/orb-up.sh",
+                    "orbsync: Rex session {:?} not found on {server}; create it there with `rex new orbsync -- orbsync serve DIR`",
                     self.session
                 ),
                 Some(s) => eprintln!("orbsync: rex forward exited ({s}), restarting"),

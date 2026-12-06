@@ -2,5 +2,6 @@
 
 pub mod engine;
 pub mod proto;
+pub mod ws;
 
 pub use engine::run_session;

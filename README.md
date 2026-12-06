@@ -1,13 +1,13 @@
 # orbsync
 
-Real-time, two-way directory sync between your machine and a remote box (like an [Amp](https://ampcode.com) orb), tunneled over [Rex](https://www.superlogical.com/rex).
+Real-time, two-way directory sync between your machine and an [Amp](https://ampcode.com) orb (or any remote box).
 
 Save a file on either side and it appears on the other in ~20 ms. No commits, no push, no manual copying.
 
 ```
-your laptop                                             remote box (orb)
-orbsync connect ──► rex forward ══ Rex over Tailscale ══► orbsync serve
-  watch · hash · send                                      watch · hash · send
+your laptop                                                 orb
+orbsync connect ══ wss:// private Amp portal (your Amp login) ══► orbsync serve
+  watch · hash · send                                         watch · hash · send
 ```
 
 ## Why it's fast
@@ -19,37 +19,39 @@ orbsync connect ──► rex forward ══ Rex over Tailscale ══► orbsyn
 - **Parallel initial scan** on all cores, reusing ripgrep's directory walker. `.gitignore` and `.orbsyncignore` rules apply, and `.git/` is never synced.
 - **Lightweight design**: plain threads, no async runtime, one TCP stream with length-prefixed frames.
 
-Measured through a real Rex tunnel: one edit lands in ~21 ms, and a 100 MB file transfers in 0.56 s.
+Measured through a real Amp portal: one edit lands in ~20 ms, and a 100 MB file transfers in 0.75 s.
 
 ## Setup
 
-**1. On the remote box**, point it at the directory to sync:
+**1. In the orb**, point it at the directory to sync:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/c0utin/orbsync/main/scripts/orb-up.sh \
-  | TS_AUTHKEY=tskey-auth-... sh -s -- ~/workspace/repo
+curl -fsSL https://raw.githubusercontent.com/c0utin/orbsync/main/scripts/orb-up.sh | sh -s -- ~/workspace/repo
 ```
 
-This script:
-- installs Rex and orbsync if they're missing
-- starts a Rex server that joins your tailnet as the device `orb` (set `ORB_NAME` to change it)
-- runs `orbsync serve` inside a Rex session called `orbsync`
+This installs orbsync, runs `orbsync serve` as a supervised service (it survives orb pause and resume), and prints the portal URL.
 
-Get the one-time auth key at https://login.tailscale.com/admin/settings/keys. Your tailnet needs MagicDNS and HTTPS certificates turned on.
-
-**2. On your machine** (with [Rex](https://www.superlogical.com/rex/docs) and Tailscale):
+**2. On your machine**, with the [Amp CLI](https://ampcode.com) signed in:
 
 ```sh
 cargo install --locked --git https://github.com/c0utin/orbsync
-rex hosts add orb https://orb.<your-tailnet>.ts.net
-orbsync connect --rex orb ~/code/myproject
+orbsync connect --portal https://<your-portal>.onamp.dev ~/code/myproject
 ```
 
-That's it. `orbsync connect` opens the Rex tunnel, syncs both directories, and then follows changes live. It reconnects by itself after sleep or network drops. To watch the server's log, run `rex attach orbsync`.
+That's it. Nothing else to install, no VPN, no open ports.
 
-### Without Rex
+### How access works
 
-`orbsync serve --bind 127.0.0.1:7878 DIR` and `orbsync connect --addr HOST:7878 DIR` work over any TCP path you already have, such as `ssh -L`. The server has no authentication of its own, so keep it on loopback and let the tunnel handle access.
+- The portal is private: only you, signed in to Amp, can reach it.
+- `orbsync connect` signs in with `amp portal login-url`, the same way your browser does, and then opens a WebSocket through the portal.
+- `orbsync serve` also refuses any portal connection that Amp does not mark as the orb's owner, so it stays closed even if the portal is made public.
+- It reconnects by itself after sleep or network drops, and wakes the orb if it was paused.
+- While connected, the orb stays awake, so it keeps billing.
+
+### Other transports
+
+- **Rex**: `orbsync connect --rex HOST` tunnels through a [Rex](https://www.superlogical.com/rex) server with `rex forward`. This needs a route to that Rex server, such as SSH or Tailscale.
+- **Any TCP path**: `orbsync connect --addr HOST:7878` works over anything you already have, such as `ssh -L`.
 
 ## How conflicts resolve
 
