@@ -36,6 +36,6 @@ fi
 cat <<EOF
 orbsync is serving $DIR
 
-On your machine (with the Amp CLI signed in):
-  orbsync connect --portal $URL /path/to/local/copy
+On your machine, run this; it installs what is missing, signs in to Amp, and syncs into ~/orbsync/$(basename "$DIR"):
+  curl -fsSL https://raw.githubusercontent.com/c0utin/orbsync/main/scripts/connect.sh | sh -s -- $URL ~/orbsync/$(basename "$DIR")
 EOF
