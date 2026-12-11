@@ -68,7 +68,31 @@ pub fn local_rex() -> Result<PathBuf> {
                 String::from_utf8_lossy(&out.stderr).trim()
             )
         })?;
-    Ok(PathBuf::from(addr))
+    Ok(PathBuf::from(percent_decode(addr)))
+}
+
+/// Rex prints socket addresses as URLs, so macOS's `Application Support` arrives as
+/// `Application%20Support`.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok());
+        match (b[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(v)) => {
+                out.push(v);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The `rex` CLI: `$ORBSYNC_REX`, else `rex` on PATH, else where Rex installs it. Agents
@@ -284,4 +308,16 @@ fn control(dial: &Dial, target: &Target) -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn decodes_rex_socket_urls() {
+        assert_eq!(
+            super::percent_decode("/Users/a/Library/Application%20Support/rex/server.sock"),
+            "/Users/a/Library/Application Support/rex/server.sock"
+        );
+        assert_eq!(super::percent_decode("/run/100%/x%2"), "/run/100%/x%2");
+    }
 }

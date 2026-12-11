@@ -170,15 +170,26 @@ impl Dialer {
         let Some(portal) = &self.portal else {
             return connect(&format!("{}{path}", self.base), None);
         };
+        let url = format!("{}{path}", self.base);
         let cached = self.cookie.lock().unwrap().clone();
-        if let Some(c) = cached
-            && let Ok(s) = connect(&format!("{}{path}", self.base), Some(&c))
+        if let Some(c) = &cached
+            && let Ok(s) = connect(&url, Some(c))
         {
             return Ok(s);
         }
-        let c = portal_cookie(portal)?;
-        *self.cookie.lock().unwrap() = Some(c.clone());
-        connect(&format!("{}{path}", self.base), Some(&c))
+        // Sign in once for everything dialing at the same moment, such as the sync and the
+        // Rex control channel at startup: whoever waited reuses the fresh cookie.
+        let mut slot = self.cookie.lock().unwrap();
+        let c = match slot.clone() {
+            Some(c) if Some(&c) != cached.as_ref() => c,
+            _ => {
+                let c = portal_cookie(portal)?;
+                *slot = Some(c.clone());
+                c
+            }
+        };
+        drop(slot);
+        connect(&url, Some(&c))
     }
 }
 
