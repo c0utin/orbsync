@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// Larger files are skipped: the LZ4 block format stores sizes as u32.
 pub const MAX_FILE: u64 = 2 << 30;
 const MAX_HEADER: u64 = 1 << 30;
@@ -50,6 +50,34 @@ pub enum Msg {
     Bye {
         reason: String,
     },
+    /// Client to server: take (or, with `release`, give up) locks on paths for `holder`.
+    LockReq {
+        id: u64,
+        paths: Vec<String>,
+        holder: String,
+        ttl_ms: u64,
+        release: bool,
+    },
+    /// Server to client: the answer to a `LockReq`, `None` when granted.
+    LockResp {
+        id: u64,
+        error: Option<String>,
+    },
+    /// Server to client: every lock now held, sent whenever it changes.
+    LockTable {
+        leases: Vec<Lease>,
+    },
+}
+
+/// A lock on a path (and everything under it) held by one side for one holder.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Lease {
+    pub path: String,
+    /// Held by the server's side (the orb) rather than the client's.
+    pub server_side: bool,
+    pub holder: String,
+    /// Time left, in milliseconds.
+    pub ttl_ms: u64,
 }
 
 pub fn write_msg<W: Write>(w: &mut W, msg: &Msg, payload: &[u8]) -> io::Result<()> {

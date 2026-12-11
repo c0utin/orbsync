@@ -4,8 +4,10 @@
 //! by [`State`] across sessions). Every update names the version it replaces, so the receiver
 //! can tell a plain update from a conflict. On a conflict the server's version wins and the
 //! other is kept next to it as `name.orbsync-conflict-<hash>.ext` on both sides, so no edit
-//! is ever overwritten unseen. An edit always beats a delete.
+//! is ever overwritten unseen. An edit always beats a delete. A file locked by one side
+//! (see [`crate::lock`]) is that side's: the other holds back its edits, and loses conflicts.
 
+use crate::lock::Locks;
 use crate::proto::{self, FileMeta, Hash, MAX_FILE, Msg, PeerId};
 use crate::state::{State, hex};
 use anyhow::{Context, Result, bail};
@@ -305,6 +307,8 @@ fn mode(_: &Metadata) -> u32 {
 
 enum Ev {
     Fs(Vec<PathBuf>),
+    /// Locks changed: held-back changes may be free to send.
+    Locks,
     Closed,
 }
 
@@ -452,8 +456,9 @@ impl Conn {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 
-    /// Syncs until the connection drops. `is_server` decides which side wins conflicts.
-    pub fn run(self, is_server: bool) -> Result<()> {
+    /// Syncs until the connection drops. `is_server` decides which side wins conflicts on
+    /// unlocked files. `locks` outlives the session, so agents keep one view of them.
+    pub fn run(self, is_server: bool, locks: Arc<Locks>) -> Result<()> {
         let Conn {
             tree,
             state,
@@ -472,6 +477,8 @@ impl Conn {
             ready: AtomicBool::new(false),
             dirty: AtomicBool::new(true),
             out: out.clone(),
+            locks,
+            held: Mutex::default(),
         });
         let res = p.sync(&stream, reader);
         out.close();
@@ -485,7 +492,7 @@ impl Conn {
 
 /// Syncs `root` with the peer on `stream` until the connection drops.
 pub fn run_session(root: &Path, stream: TcpStream, is_server: bool) -> Result<()> {
-    Conn::handshake(root, stream)?.run(is_server)
+    Conn::handshake(root, stream)?.run(is_server, Locks::new(is_server))
 }
 
 struct Peer {
@@ -498,6 +505,9 @@ struct Peer {
     ready: AtomicBool,
     dirty: AtomicBool,
     out: Arc<Outbox>,
+    locks: Arc<Locks>,
+    /// Paths changed here while the other side held their lock, to send once it is released.
+    held: Mutex<BTreeSet<String>>,
 }
 
 impl Peer {
@@ -535,6 +545,14 @@ impl Peer {
             base: base.iter().map(|(p, h)| (p.clone(), *h)).collect(),
         };
         self.out.push(hello, Vec::new(), true)?;
+        let out = self.out.clone();
+        let lock_tx = ev_tx.clone();
+        self.locks.attach(
+            Box::new(move |m| out.push(m, Vec::new(), false)),
+            Box::new(move || {
+                let _ = lock_tx.send(Ev::Locks);
+            }),
+        );
 
         let (theirs, their_base) = loop {
             match proto::read_msg(&mut reader)? {
@@ -624,6 +642,7 @@ impl Peer {
         // Stop the reader and wait for it, so nothing is written after the session ends.
         let _ = stream.shutdown(Shutdown::Both);
         let _ = reader_thread.join();
+        self.locks.detach();
         drop(watcher);
         res
     }
@@ -660,7 +679,9 @@ impl Peer {
             match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(Ev::Fs(paths)) => batch.extend(paths),
                 Ok(Ev::Closed) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                Err(RecvTimeoutError::Timeout) => {
+                Ok(Ev::Locks) | Err(RecvTimeoutError::Timeout) => {
+                    // Locks change on request and also expire, so check on every tick.
+                    self.release_held()?;
                     self.save();
                     continue;
                 }
@@ -669,6 +690,7 @@ impl Peer {
             while let Some(left) = deadline.checked_duration_since(Instant::now()) {
                 match rx.recv_timeout(DEBOUNCE.min(left)) {
                     Ok(Ev::Fs(paths)) => batch.extend(paths),
+                    Ok(Ev::Locks) => self.release_held()?,
                     Ok(Ev::Closed) => return Ok(()),
                     Err(_) => break,
                 }
@@ -681,6 +703,38 @@ impl Peer {
                 }
             }
         }
+    }
+
+    /// Sends the held-back changes whose lock the other side no longer holds.
+    fn release_held(&self) -> Result<()> {
+        let free: Vec<String> = {
+            let mut held = self.held.lock().unwrap();
+            let free = held
+                .iter()
+                .filter(|p| !self.locks.theirs(p))
+                .cloned()
+                .collect();
+            held.retain(|p| self.locks.theirs(p));
+            free
+        };
+        for rel in free {
+            eprintln!("▶ {rel}: unlocked, sending");
+            self.sync_path(&rel, &self.tree.root.join(&rel), true)?;
+        }
+        Ok(())
+    }
+
+    /// Holds back a change to `rel` while the other side holds its lock.
+    fn hold(&self, rel: &str) -> bool {
+        if !self.locks.theirs(rel) {
+            return false;
+        }
+        if self.held.lock().unwrap().insert(rel.to_owned()) {
+            eprintln!(
+                "⏸ {rel}: locked by the other machine; holding this change until it is released"
+            );
+        }
+        true
     }
 
     /// Sends whatever changed at `abs`: a file, a whole new directory, or a deletion.
@@ -708,6 +762,9 @@ impl Peer {
     }
 
     fn sync_file(&self, rel: &str, abs: &Path, md: &Metadata, wait: bool) -> Result<()> {
+        if self.hold(rel) {
+            return Ok(());
+        }
         let stamp = Stamp::of(md);
         if self
             .known
@@ -774,6 +831,7 @@ impl Peer {
             }
             paths
                 .into_iter()
+                .filter(|p| !self.hold(p))
                 .map(|p| {
                     let k = known.remove(&p).unwrap();
                     (p, k.hash)
@@ -798,6 +856,25 @@ impl Peer {
                 Msg::Put { meta, base } => self.apply_put(meta, base, &payload),
                 Msg::Delete { path, base } => self.apply_delete(&path, base),
                 Msg::Ping => Ok(()),
+                Msg::LockReq {
+                    id,
+                    paths,
+                    holder,
+                    ttl_ms,
+                    release,
+                } if self.is_server => {
+                    self.locks.handle_req(id, paths, holder, ttl_ms, release);
+                    Ok(())
+                }
+                Msg::LockResp { id, error } => {
+                    self.locks.resolve(id, error);
+                    Ok(())
+                }
+                Msg::LockTable { leases } if !self.is_server => {
+                    self.locks.set_table(leases);
+                    Ok(())
+                }
+                Msg::LockReq { .. } | Msg::LockTable { .. } => Ok(()),
                 Msg::Bye { reason } => bail!("the other side ended the session: {reason}"),
                 Msg::Id { .. } | Msg::Hello { .. } => bail!("unexpected handshake message"),
             };
@@ -858,9 +935,12 @@ impl Peer {
                     );
                     return Ok(());
                 }
-                // A missing file is never a conflict: an edit beats a delete.
-                if let Some(ours) = cur.filter(|_| cur != base) {
-                    if self.is_server {
+                // A missing file is never a conflict: an edit beats a delete. While this side
+                // holds the lock, any change from the other side is a conflict it loses.
+                let mine = self.locks.mine(rel);
+                let wins = mine || (self.is_server && !self.locks.theirs(rel));
+                if let Some(ours) = cur.filter(|_| cur != base || mine) {
+                    if wins {
                         // Ours stays, theirs is kept next to it, and the peer gets ours.
                         fs::rename(&tmp, conflict_path(&abs, &meta.hash))?;
                         eprintln!(

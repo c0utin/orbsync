@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use orbsync::lock::{self, Locks};
 use orbsync::{Conn, PeerId, agents, mcp, tunnel, ws};
+use serde_json::json;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -53,6 +55,59 @@ enum Cli {
     /// Install the `remote-machine` skill and register `orbsync mcp` with the agents
     /// on this machine (Amp, Claude Code, Codex). Safe to run again.
     Agents,
+    /// Lock files or folders in the synced folder for both machines, until `unlock` or the
+    /// time limit. While locked, the other machine's edits to them are held back.
+    Lock {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Who holds the lock, shown to the other side.
+        #[arg(long, default_value = "you")]
+        holder: String,
+        /// Seconds until the lock expires unless taken again.
+        #[arg(long, default_value_t = 600)]
+        ttl: u64,
+        /// Seconds to wait while someone else holds them.
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+    },
+    /// Release locks this machine holds on PATHS.
+    Unlock {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Release only this holder's locks.
+        #[arg(long, default_value = "")]
+        holder: String,
+    },
+    /// List the locks on the synced folder.
+    Locks,
+    /// Wait until the other machine holds no lock on PATHS (on anything, without PATHS).
+    Wait {
+        paths: Vec<PathBuf>,
+        /// Give up after this many seconds.
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+    },
+}
+
+/// Paths from the command line, made absolute so the running orbsync can place them.
+fn abs_paths(paths: &[PathBuf]) -> Result<Vec<String>> {
+    let cwd = std::env::current_dir()?;
+    Ok(paths
+        .iter()
+        .map(|p| cwd.join(p).to_string_lossy().into_owned())
+        .collect())
+}
+
+fn print_locks(v: &serde_json::Value) {
+    for l in v["locks"].as_array().into_iter().flatten() {
+        println!(
+            "{}  {} on {}  {}s left",
+            l["path"].as_str().unwrap_or(""),
+            l["holder"].as_str().unwrap_or(""),
+            l["side"].as_str().unwrap_or(""),
+            l["seconds_left"]
+        );
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -66,8 +121,8 @@ struct Active {
     stream: TcpStream,
 }
 
-#[derive(Default)]
 struct Server {
+    locks: Arc<Locks>,
     active: Mutex<Option<Active>>,
     /// Held for a whole session, so a replacement starts only after the old one fully stopped.
     session: Mutex<()>,
@@ -119,7 +174,7 @@ impl Server {
             return Ok(()); // replaced by a newer connection while waiting
         }
         eprintln!("orbsync: peer connected");
-        let res = conn.run(true);
+        let res = conn.run(true, self.locks.clone());
         let mut active = lock(&self.active);
         if mine(&active) {
             *active = None;
@@ -133,6 +188,32 @@ fn main() -> Result<()> {
     match Cli::parse() {
         Cli::Mcp => mcp::serve(),
         Cli::Agents => agents::install(),
+        Cli::Lock {
+            paths,
+            holder,
+            ttl,
+            wait,
+        } => {
+            let v =
+                lock::lock_waiting(&abs_paths(&paths)?, &holder, ttl, Duration::from_secs(wait))?;
+            print_locks(&v);
+            Ok(())
+        }
+        Cli::Unlock { paths, holder } => {
+            lock::call(json!({"op": "unlock", "paths": abs_paths(&paths)?, "holder": holder}))?;
+            Ok(())
+        }
+        Cli::Locks => {
+            print_locks(&lock::call(json!({"op": "list"}))?);
+            Ok(())
+        }
+        Cli::Wait { paths, timeout } => {
+            let v = lock::wait_free(&abs_paths(&paths)?, Duration::from_secs(timeout))?;
+            if v["blocking"].as_array().is_some_and(|b| !b.is_empty()) {
+                anyhow::bail!("still locked by the other machine: {}", v["blocking"]);
+            }
+            Ok(())
+        }
         Cli::Serve {
             dir,
             bind,
@@ -146,7 +227,16 @@ fn main() -> Result<()> {
             {
                 eprintln!("orbsync: Rex tunnel off: {e:#}");
             }
-            let server = Arc::new(Server::default());
+            let locks = Locks::new(true);
+            if let Err(e) = lock::serve_control(locks.clone(), &dir) {
+                eprintln!("orbsync: file locks off: {e:#}");
+            }
+            let server = Arc::new(Server {
+                locks,
+                active: Mutex::default(),
+                session: Mutex::default(),
+                next_id: AtomicU64::default(),
+            });
             for stream in listener.incoming() {
                 let stream = match stream {
                     Ok(s) => s,
@@ -197,6 +287,10 @@ fn main() -> Result<()> {
             if let Err(e) = res {
                 eprintln!("orbsync: Rex tunnel off: {e:#}");
             }
+            let locks = Locks::new(false);
+            if let Err(e) = lock::serve_control(locks.clone(), &dir) {
+                eprintln!("orbsync: file locks off: {e:#}");
+            }
             let mut backoff = Duration::from_millis(100);
             loop {
                 tunnel.ensure()?;
@@ -207,7 +301,9 @@ fn main() -> Result<()> {
                 match stream {
                     Ok(stream) => {
                         let started = Instant::now();
-                        match Conn::handshake(&dir, stream).and_then(|c| c.run(false)) {
+                        match Conn::handshake(&dir, stream)
+                            .and_then(|c| c.run(false, locks.clone()))
+                        {
                             Ok(()) => eprintln!("orbsync: disconnected, reconnecting"),
                             Err(e) => eprintln!("orbsync: {e:#}"),
                         }

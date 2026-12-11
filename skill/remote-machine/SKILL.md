@@ -25,13 +25,33 @@ the user's computer, it is the orb: a Linux sandbox with the thread's repository
 | `remote_send` | Type text or press keys (`enter`, `ctrl+c`) in a terminal |
 | `remote_open` | Open a URL or file in that machine's browser or app |
 | `remote_list` / `remote_stop` | See and close the terminals you opened |
+| `sync_lock` / `sync_unlock` | Lock files or folders for both machines while you write them |
+| `sync_wait` | Stand by until the other machine's agent releases its locks |
+| `sync_locks` | See who holds which locks |
+
+## Locks keep two agents from writing one file
+
+A lock covers a path and everything under it, on both machines. While one side holds it,
+the other side's edits to those files are held back instead of synced, and if both changed a
+file the holder's version wins; the other edit is kept as `name.orbsync-conflict-<hash>.ext`.
+
+- Before editing files the other machine's agent may also touch, `sync_lock` them. If the
+  other machine holds them, `sync_lock` stands by until they are free (`wait_seconds`). If it
+  still fails, tell the user who holds them instead of editing anyway.
+- Release with `sync_unlock` as soon as you finish; locks also expire (`ttl_seconds`,
+  default 10 minutes), so renew long work by locking again.
+- When you hand a task to another harness, pass the files it will write as `lock` to
+  `remote_agent`. It locks them on that machine before starting and unlocks when it exits.
+  Do not edit those files meanwhile: `sync_wait` on them, then read its results.
+- Never delete or overwrite `.orbsync-conflict-` copies without reading them; they hold the
+  edit that lost.
 
 ## How to work
 
 - Call `remote_status` once before anything else. If it says the other machine is not
   reachable, tell the user to start `orbsync connect` on their computer (the command the
   orbsync setup printed) and stop; do not try to fix the tunnel yourself.
-- Hand work over through the synced folder. Write the task, inputs, or a plan into a file
+- Hand work over through the synced folder, and lock what you write (see below). Write the task, inputs, or a plan into a file
   there, start the other harness pointing at it, and read its results from files it writes.
   Do not paste large content through `remote_send`.
 - For another harness, prefer headless: `remote_agent` with a `prompt`, then `remote_read`

@@ -2,11 +2,21 @@
 //! It drives the other side's Rex server through `~/.orbsync/peer.sock`, so the same
 //! binary works in the orb (reaching your machine) and on your machine (reaching the orb).
 
+use crate::lock;
 use crate::tunnel::{peer_socket, rex_bin};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+/// Who this agent is, for its locks: the MCP client's name and this machine's.
+static HOLDER: OnceLock<String> = OnceLock::new();
+
+fn holder() -> &'static str {
+    HOLDER.get().map(String::as_str).unwrap_or("agent")
+}
 
 /// Rex session on the other side that holds everything these tools start.
 const SESSION: &str = "orbsync";
@@ -29,12 +39,23 @@ pub fn serve() -> Result<()> {
         };
         let method = req["method"].as_str().unwrap_or("");
         let resp = match method {
-            "initialize" => json!({"jsonrpc": "2.0", "id": id, "result": {
-                "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "orbsync-remote", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": INSTRUCTIONS,
-            }}),
+            "initialize" => {
+                let client = req["params"]["clientInfo"]["name"]
+                    .as_str()
+                    .unwrap_or("agent");
+                let host = Command::new("uname")
+                    .arg("-n")
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                    .unwrap_or_default();
+                let _ = HOLDER.set(format!("{client} on {host}"));
+                json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "orbsync-remote", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": INSTRUCTIONS,
+                }})
+            }
             "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
             "tools/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools()}}),
             "tools/call" => {
@@ -58,7 +79,7 @@ pub fn serve() -> Result<()> {
     Ok(())
 }
 
-const INSTRUCTIONS: &str = "Tools for the other machine linked by orbsync: the user's computer when you run in an Amp orb, the orb when you run on the user's computer. Both machines share one synced folder; a file saved there appears on the other side within about 20 ms. Commands start in that folder.";
+const INSTRUCTIONS: &str = "Tools for the other machine linked by orbsync: the user's computer when you run in an Amp orb, the orb when you run on the user's computer. Both machines share one synced folder; a file saved there appears on the other side within about 20 ms. Commands start in that folder. Before editing files another agent on the other machine may also edit, lock them with sync_lock and unlock them when done; if the other machine holds them, sync_lock waits on standby until they are free.";
 
 fn tools() -> Value {
     json!([
@@ -83,6 +104,7 @@ fn tools() -> Value {
                 "harness": {"type": "string", "enum": ["claude", "codex", "gemini", "amp"]},
                 "prompt": {"type": "string", "description": "Task for the harness. Omit to open it interactively."},
                 "label": {"type": "string"},
+                "lock": {"type": "array", "items": {"type": "string"}, "description": "Files or folders in the synced folder the harness will write. It locks them on its machine before starting and unlocks them when it exits, so this side waits instead of colliding."},
             }},
         },
         {
@@ -109,6 +131,35 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "required": ["target"], "properties": {
                 "target": {"type": "string"},
             }},
+        },
+        {
+            "name": "sync_lock",
+            "description": "Lock files or folders in the synced folder for both machines before writing them. While you hold the lock, the other machine's edits to them are held back and lose to yours, so nothing you write is overwritten. If the other machine holds them, waits on standby up to wait_seconds for its agent to finish. Renew by locking again; release with sync_unlock as soon as you are done.",
+            "inputSchema": {"type": "object", "required": ["paths"], "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Paths relative to the synced folder, or absolute inside it. A folder covers everything under it; \".\" is the whole folder."},
+                "ttl_seconds": {"type": "number", "description": "Expires after this long unless renewed. Default 600."},
+                "wait_seconds": {"type": "number", "description": "Standby time while another holder has them. Default 120, at most 600."},
+            }},
+        },
+        {
+            "name": "sync_unlock",
+            "description": "Release locks you took with sync_lock, letting the other machine's held-back edits through.",
+            "inputSchema": {"type": "object", "required": ["paths"], "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}},
+            }},
+        },
+        {
+            "name": "sync_wait",
+            "description": "Stand by until the other machine's agent releases its locks on paths (any of its locks, if paths is empty), for example before reading files it is writing. Returns what is still locked if wait_seconds runs out.",
+            "inputSchema": {"type": "object", "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "wait_seconds": {"type": "number", "description": "Default 300, at most 3600."},
+            }},
+        },
+        {
+            "name": "sync_locks",
+            "description": "List the locks on the synced folder: path, holder, which machine, and time left.",
+            "inputSchema": {"type": "object", "properties": {}},
         },
         {
             "name": "remote_list",
@@ -152,6 +203,18 @@ fn call(name: &str, a: &Value) -> Result<String> {
                 ("amp", Some(p)) => format!("amp -x {}", q(p)),
                 ("claude" | "codex" | "gemini" | "amp", None) => h.to_owned(),
                 _ => bail!("unknown harness {h}"),
+            };
+            let locked = strings(&a["lock"]);
+            let cmd = if locked.is_empty() {
+                cmd
+            } else {
+                // Locks on the harness's machine, so this side is the one that waits.
+                let paths: Vec<String> = locked.iter().map(|p| q(p)).collect();
+                let paths = paths.join(" ");
+                format!(
+                    "o=$(command -v orbsync || echo \"$HOME/.cargo/bin/orbsync\"); \"$o\" lock --wait 300 --holder {holder} -- {paths} || exit 75; {cmd}; s=$?; \"$o\" unlock --holder {holder} -- {paths}; exit $s",
+                    holder = format!("\"{h} on $(uname -n)\""),
+                )
             };
             let id = start(&cmd, Some(s("label").unwrap_or(h)), true)?;
             Ok(format!(
@@ -199,6 +262,43 @@ fn call(name: &str, a: &Value) -> Result<String> {
             let (code, out, _) = run_wait(&cmd, Some("open"), 20)?;
             Ok(format!("{out}exit {}", code.unwrap_or(-1)))
         }
+        "sync_lock" => {
+            let paths = strings(&a["paths"]);
+            if paths.is_empty() {
+                bail!("paths is required");
+            }
+            let ttl = a["ttl_seconds"].as_f64().unwrap_or(600.0).max(1.0) as u64;
+            let v = lock::lock_waiting(
+                &paths,
+                holder(),
+                ttl,
+                Duration::from_secs(secs("wait_seconds", 120.0)),
+            )?;
+            Ok(format!(
+                "locked for {ttl}s as {}\n{}",
+                holder(),
+                locks_text(&v)
+            ))
+        }
+        "sync_unlock" => {
+            let v = lock::call(
+                json!({"op": "unlock", "paths": strings(&a["paths"]), "holder": holder()}),
+            )?;
+            Ok(format!("unlocked\n{}", locks_text(&v)))
+        }
+        "sync_wait" => {
+            let wait = a["wait_seconds"]
+                .as_f64()
+                .unwrap_or(300.0)
+                .clamp(0.0, 3600.0) as u64;
+            let v = lock::wait_free(&strings(&a["paths"]), Duration::from_secs(wait))?;
+            Ok(if v["blocking"].as_array().is_none_or(|b| b.is_empty()) {
+                "free: the other machine holds no lock on them".to_owned()
+            } else {
+                format!("still locked after {wait}s\n{}", locks_text(&v))
+            })
+        }
+        "sync_locks" => Ok(locks_text(&lock::call(json!({"op": "list"}))?)),
         "remote_list" => rex(&["block", "ls", "-s", SESSION]),
         "remote_stop" => {
             if a["all"].as_bool().unwrap_or(false) {
@@ -218,6 +318,39 @@ fn call(name: &str, a: &Value) -> Result<String> {
             Ok("closed".into())
         }
         _ => bail!("unknown tool {name}"),
+    }
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn locks_text(v: &Value) -> String {
+    let lines: Vec<String> = v["locks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|l| {
+            format!(
+                "{}: locked by {} on {}, {}s left",
+                l["path"].as_str().unwrap_or(""),
+                l["holder"].as_str().unwrap_or(""),
+                l["side"].as_str().unwrap_or(""),
+                l["seconds_left"]
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        "no locks".into()
+    } else {
+        lines.join("\n")
     }
 }
 

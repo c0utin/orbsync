@@ -353,3 +353,93 @@ fn rex_tunnel_both_ways() {
         h.join().unwrap();
     }
 }
+
+/// Like `connect`, with lock tables the test can use: (server's, client's).
+fn connect_locked(a: &Path, b: &Path) -> (Arc<orbsync::lock::Locks>, Arc<orbsync::lock::Locks>) {
+    use orbsync::lock::Locks;
+    let (la, lb) = (Locks::new(true), Locks::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (sa, sb, l) = (a.to_owned(), b.to_owned(), la.clone());
+    thread::spawn(move || orbsync::Conn::handshake(&sa, listener.accept()?.0)?.run(true, l));
+    let l = lb.clone();
+    thread::spawn(move || orbsync::Conn::handshake(&sb, TcpStream::connect(addr)?)?.run(false, l));
+    (la, lb)
+}
+
+/// While the client's agent holds a lock, the server's edit is held back, a second lock is
+/// refused, and the holder's version wins with the held-back edit kept as a conflict copy.
+#[test]
+fn lock_holder_wins() {
+    let (a, b, _ta, _tb) = setup();
+    fs::write(a.join("f.txt"), "v0").unwrap();
+    let (la, lb) = connect_locked(&a, &b);
+    wait_until("first sync", || {
+        read(&b.join("f.txt")).as_deref() == Some("v0")
+    });
+
+    let ttl = Duration::from_secs(60);
+    lb.request(vec!["f.txt".into()], "claude", ttl, false)
+        .unwrap();
+    let refused = la
+        .request(vec!["f.txt".into()], "amp", ttl, false)
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("locked by claude"),
+        "{refused}"
+    );
+
+    fs::write(a.join("f.txt"), "server edit").unwrap();
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        read(&b.join("f.txt")).as_deref(),
+        Some("v0"),
+        "edit was not held back"
+    );
+    assert!(
+        conflicts(&b).is_empty(),
+        "edit was sent instead of held back"
+    );
+
+    fs::write(b.join("f.txt"), "holder edit").unwrap();
+    wait_until("holder's version and a conflict copy on both sides", || {
+        read(&a.join("f.txt")).as_deref() == Some("holder edit")
+            && conflicts(&a) == ["server edit"]
+            && conflicts(&b) == ["server edit"]
+    });
+    lb.request(vec!["f.txt".into()], "claude", ttl, true)
+        .unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(read(&a.join("f.txt")).as_deref(), Some("holder edit"));
+    assert_eq!(read(&b.join("f.txt")).as_deref(), Some("holder edit"));
+}
+
+/// A change held back under the other side's folder lock goes out once it is released.
+#[test]
+fn held_back_edit_is_sent_after_unlock() {
+    let (a, b, _ta, _tb) = setup();
+    fs::create_dir(a.join("src")).unwrap();
+    fs::write(a.join("src/x.rs"), "v0").unwrap();
+    let (_la, lb) = connect_locked(&a, &b);
+    wait_until("first sync", || {
+        read(&b.join("src/x.rs")).as_deref() == Some("v0")
+    });
+
+    let ttl = Duration::from_secs(60);
+    lb.request(vec!["src".into()], "codex", ttl, false).unwrap();
+    fs::write(a.join("src/x.rs"), "later").unwrap();
+    fs::write(a.join("free.txt"), "not locked").unwrap();
+    wait_until("unlocked file", || read(&b.join("free.txt")).is_some());
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        read(&b.join("src/x.rs")).as_deref(),
+        Some("v0"),
+        "edit was not held back"
+    );
+
+    lb.request(vec!["src".into()], "codex", ttl, true).unwrap();
+    wait_until("held edit after unlock", || {
+        read(&b.join("src/x.rs")).as_deref() == Some("later")
+    });
+    assert!(conflicts(&b.join("src")).is_empty());
+}

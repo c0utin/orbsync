@@ -107,6 +107,7 @@ Each side runs a Rex server, and orbsync carries a tunnel to it next to the sync
 | `remote_read`, `remote_send` | Read a terminal's screen, type text or keys into it |
 | `remote_open` | Opens a URL or file in that machine's browser or app |
 | `remote_list`, `remote_stop` | List and close the terminals these tools opened |
+| `sync_lock`, `sync_unlock`, `sync_wait`, `sync_locks` | Lock files for both machines, wait for the other side's locks, list them |
 
 **Anyone who can sync can run anything on the other machine, as you.** The portal admits only collaborators on the orb's thread, the same check the sync uses, and the sockets are owner-only (0600). Making the thread multiplayer gives its collaborators a shell on your machine.
 
@@ -137,6 +138,15 @@ Each side remembers the last version of every file the two sides agreed on (in `
 - A file deleted on one side and edited on the other is kept: an edit beats a delete.
 
 On the very first connect nothing is agreed yet, so every file that differs between the two sides is a conflict.
+
+## Locks keep two agents from writing one file
+
+Either side can lock files or folders for both machines: `orbsync lock PATH…` (`unlock`, `locks`, and `wait` go with it), or the `sync_*` MCP tools agents use. The orb decides every request, so two agents can never both get the same file. A lock covers a path and everything under it, and expires after 10 minutes unless taken again.
+
+- While the other machine holds a lock, edits to its files here are held back instead of synced, and sent once it is released.
+- If both sides changed a locked file, the holder's version wins; the other edit is kept as a conflict copy, as above.
+- An agent that wants a locked file waits on standby (`sync_lock` with `wait_seconds`, or `sync_wait`) until the holder finishes. `remote_agent` with `lock` takes the locks on the harness's machine before it starts and releases them when it exits.
+- Locks the client holds end when it disconnects, since the orb can no longer enforce them.
 
 ## Safety
 

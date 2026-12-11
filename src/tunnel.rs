@@ -134,7 +134,7 @@ fn splice(unix: UnixStream, tcp: TcpStream) -> io::Result<()> {
 }
 
 /// Listens on `path`, owner-only, replacing a socket that nothing listens on any more.
-fn listen(path: &Path) -> Result<UnixListener> {
+pub(crate) fn listen(path: &Path) -> Result<UnixListener> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;

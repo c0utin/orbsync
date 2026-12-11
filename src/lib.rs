@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod engine;
+pub mod lock;
 pub mod mcp;
 pub mod proto;
 pub mod state;
