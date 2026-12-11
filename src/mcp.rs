@@ -134,7 +134,7 @@ fn tools() -> Value {
         },
         {
             "name": "sync_lock",
-            "description": "Lock files or folders in the synced folder for both machines before writing them. While you hold the lock, the other machine's edits to them are held back and lose to yours, so nothing you write is overwritten. If the other machine holds them, waits on standby up to wait_seconds for its agent to finish. Renew by locking again; release with sync_unlock as soon as you are done.",
+            "description": "Lock files or folders in the synced folder for both machines before writing them. While you hold the lock, the other machine's edits to them are held back, and if both of you change a file, your version stays and theirs becomes a conflict copy. Held-back edits are sent when you unlock, as ordinary later edits, so finish writing before you unlock. If the other machine holds them, waits on standby up to wait_seconds for its agent to finish. Renew by locking again; release with sync_unlock as soon as you are done.",
             "inputSchema": {"type": "object", "required": ["paths"], "properties": {
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Paths relative to the synced folder, or absolute inside it. A folder covers everything under it; \".\" is the whole folder."},
                 "ttl_seconds": {"type": "number", "description": "Expires after this long unless renewed. Default 600."},

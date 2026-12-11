@@ -38,6 +38,9 @@ file the holder's version wins; the other edit is kept as `name.orbsync-conflict
 - Before editing files the other machine's agent may also touch, `sync_lock` them. If the
   other machine holds them, `sync_lock` stands by until they are free (`wait_seconds`). If it
   still fails, tell the user who holds them instead of editing anyway.
+- Edits the other side made while you held the lock are sent when you unlock, and replace
+  your version if you did not change that file again. Check the file after unlocking when
+  that matters.
 - Release with `sync_unlock` as soon as you finish; locks also expire (`ttl_seconds`,
   default 10 minutes), so renew long work by locking again.
 - When you hand a task to another harness, pass the files it will write as `lock` to

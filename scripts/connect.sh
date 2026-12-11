@@ -32,7 +32,10 @@ if ! command -v rex >/dev/null && [ ! -x "/Applications/$APP" ] &&
         hdiutil detach -quiet "$TMP/mnt"
         rm -rf "$TMP"
     else
-        curl -fsSL --compressed https://pkgs.superlogical.com/rex/install.sh | sh -s -- --user
+        # Without systemd's user manager (containers, WSL1) the script installs rex and then
+        # fails to register its service. orbsync starts the server itself, so that is fine.
+        curl -fsSL --compressed https://pkgs.superlogical.com/rex/install.sh | sh -s -- --user ||
+            [ -x "$HOME/.local/bin/rex" ]
     fi
 fi
 # Gives Amp, Claude Code, and Codex on this machine the tools to drive the orb.
