@@ -7,6 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -55,13 +56,17 @@ fn collaborator(values: &[&str]) -> bool {
         .all(|v| v.split(',').any(|t| t.trim() == "collaborator=yes"))
 }
 
-/// Serves one HTTP connection on the server: a WebSocket upgrade becomes a sync
+/// Serves one HTTP connection on the server: a WebSocket upgrade becomes a byte
 /// stream, any other request gets a short status page (this also wakes a paused orb).
-/// Returns the engine's end of the bridged stream.
-pub fn accept(stream: TcpStream, require_collaborator: bool) -> Result<Option<TcpStream>> {
+/// Returns the request path and the local end of the bridged stream.
+pub fn accept(
+    stream: TcpStream,
+    require_collaborator: bool,
+) -> Result<Option<(String, TcpStream)>> {
     let Some((len, head)) = peek_head(&stream)? else {
         return Ok(None);
     };
+    let path = head.split(' ').nth(1).unwrap_or("/").to_owned();
     if !head.contains("upgrade: websocket") {
         let mut s = &stream;
         s.read_exact(&mut vec![0u8; len])?;
@@ -107,7 +112,7 @@ pub fn accept(stream: TcpStream, require_collaborator: bool) -> Result<Option<Tc
             eprintln!("orbsync: websocket: {e:#}");
         }
     });
-    Ok(Some(engine))
+    Ok(Some((path, engine)))
 }
 
 /// Connects to `orbsync serve` at a `ws://` or `wss://` URL. Returns the engine's end.
@@ -131,9 +136,54 @@ pub fn connect(url: &str, cookie: Option<&str>) -> Result<TcpStream> {
     Ok(engine)
 }
 
-/// Connects to `orbsync serve` behind an Amp portal, signing in with the local `amp` CLI.
-pub fn connect_portal(portal: &str) -> Result<TcpStream> {
-    let portal = portal.trim_end_matches('/');
+/// Dials WebSocket paths on `orbsync serve`: straight to an address (`ws://`), or behind an
+/// Amp portal, signing in with the local `amp` CLI and reusing the cookie until it fails.
+pub struct Dialer {
+    portal: Option<String>,
+    base: String,
+    cookie: Mutex<Option<String>>,
+}
+
+impl Dialer {
+    pub fn portal(url: &str) -> Dialer {
+        let url = url.trim_end_matches('/').to_owned();
+        let host = url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
+        Dialer {
+            base: format!("wss://{host}"),
+            portal: Some(url),
+            cookie: Mutex::new(None),
+        }
+    }
+
+    /// A server reached directly, such as `127.0.0.1:7878` at the end of a tunnel.
+    pub fn addr(addr: &str) -> Dialer {
+        Dialer {
+            base: format!("ws://{addr}"),
+            portal: None,
+            cookie: Mutex::new(None),
+        }
+    }
+
+    pub fn dial(&self, path: &str) -> Result<TcpStream> {
+        let Some(portal) = &self.portal else {
+            return connect(&format!("{}{path}", self.base), None);
+        };
+        let cached = self.cookie.lock().unwrap().clone();
+        if let Some(c) = cached
+            && let Ok(s) = connect(&format!("{}{path}", self.base), Some(&c))
+        {
+            return Ok(s);
+        }
+        let c = portal_cookie(portal)?;
+        *self.cookie.lock().unwrap() = Some(c.clone());
+        connect(&format!("{}{path}", self.base), Some(&c))
+    }
+}
+
+/// Signs in to an Amp portal with the local `amp` CLI and returns its session cookie.
+fn portal_cookie(portal: &str) -> Result<String> {
     let out = Command::new("amp")
         .args(["portal", "login-url", portal])
         .output()
@@ -173,10 +223,7 @@ pub fn connect_portal(portal: &str) -> Result<TcpStream> {
     // if it really needs one, the WebSocket handshake fails with a clear status.
     // A plain page load wakes a paused orb; a WebSocket alone would not.
     let _ = agent.get(portal).header("cookie", &cookie).call();
-    let host = portal
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    connect(&format!("wss://{host}/"), Some(&cookie))
+    Ok(cookie)
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {

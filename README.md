@@ -4,10 +4,15 @@ Real-time, two-way directory sync between your machine and an [Amp](https://ampc
 
 Save a file on either side and it appears on the other in ~20 ms. No commits, no push, no manual copying.
 
+It also links the two machines' [Rex](https://www.superlogical.com/rex) servers, both ways. An Amp agent in the orb can run commands and other harnesses on your machine (Claude Code, Codex, Gemini CLI, Antigravity, your browser and sign-ins), and Claude Code, Codex, or Amp on your machine can do the same in the orb. Both work in the shared folder.
+
 ```
 your laptop                                                 orb
 orbsync connect ══ wss:// private Amp portal (your Amp login) ══► orbsync serve
   watch · hash · send                                         watch · hash · send
+  Rex server  ◄── ~/.orbsync/peer.sock (in the orb)            Rex server
+  ~/.orbsync/peer.sock (on your machine) ──────────────────►
+  orbsync mcp: remote_* tools for local agents                orbsync mcp: remote_* tools for Amp
 ```
 
 ## Quick start
@@ -43,6 +48,9 @@ cd ~/.config/orbsync && amp orb service status orbsync   # expect: active (runni
 - Run it in a terminal on their machine (macOS, Linux, or WSL on Windows) and keep it running. It reconnects by itself after sleep or network drops.
 - The local folder, `~/orbsync/<name>` unless they change the last argument, starts as a copy of the orb's directory. Point it at an empty or new folder: on the first connect, every file that differs on both sides becomes a conflict copy.
 - While it is connected, the orb stays awake and keeps billing.
+- Once it is connected, you and agents on either machine can use the other one: ask for things like "run the tests on my Mac", "have Claude Code on my machine review this", or "open this page in my browser". Every terminal opened that way shows up in the `orbsync` session of the Rex app.
+
+**5. Using the other machine.** Setup installs the `remote-machine` skill and its `orbsync-remote` MCP server, on both sides. Load the skill when the user wants anything done on their machine, then call `remote_status` first. When it reports the other machine unreachable, the user's `connect` is not running.
 
 Do not clone or build this repository, and do not make the portal public: the private portal is what keeps the directory private. Do not commit `.orbsync-conflict-*` files.
 
@@ -54,6 +62,8 @@ Do not clone or build this repository, and do not make the portal public: the pr
 | `amp: command not found` in step 2 | You are not in an Amp orb. Tell the user, and point them to the `--addr` transport below. |
 | The user's `connect` fails with `only collaborators on the orb's thread can sync` | They are signed in to the Amp CLI with a different account. Have them run `amp login` with the account that owns the thread. |
 | The user wants to stop syncing | `cd ~/.config/orbsync && amp orb service stop orbsync` in the orb, or Ctrl-C on their machine. |
+| `remote_status` says the other machine is not reachable | The user's `orbsync connect` is not running or has not reconnected yet. Ask them to start it again. |
+| `run rex: No such file or directory` | Rex is missing on that side. Rerun step 2 in the orb, or the `connect.sh` line on their machine. |
 | The user wants another directory | Rerun step 2 with the new directory, then send them the new command. One directory syncs at a time. |
 
 ## Setup by hand
@@ -79,6 +89,28 @@ orbsync connect --portal https://<your-portal>.onamp.dev ~/code/myproject
 - One machine syncs at a time. The same machine reconnecting replaces its old connection; a different machine or directory is refused until the first one disconnects.
 - It reconnects by itself after sleep or network drops, notices a dead connection within 30 seconds, and wakes the orb if it was paused. Amp may close portal connections when it deploys; orbsync just reconnects.
 - While connected, the orb stays awake, so it keeps billing.
+
+## Agents on both machines
+
+Each side runs a Rex server, and orbsync carries a tunnel to it next to the sync stream: `~/.orbsync/peer.sock` on each machine leads to the other machine's Rex server, so `rex -S unix://$HOME/.orbsync/peer.sock ls` works from both. Each tunneled connection is its own WebSocket through the portal, so a large file transfer never delays a keystroke. The orb cannot dial your machine, so your machine keeps a control channel open and dials back each time the orb asks.
+
+`orbsync agents` (run by both setup scripts) installs:
+
+- the `remote-machine` skill in `~/.agents/skills` (Amp, Codex, OpenCode, Pi) and `~/.claude/skills`;
+- the `orbsync-remote` MCP server, which is `orbsync mcp`: for Amp inside the skill, and registered with `claude mcp add` and `codex mcp add` when those are installed.
+
+| Tool | Does |
+|---|---|
+| `remote_status` | OS, user, synced folder, and installed harnesses on the other side |
+| `remote_run` | Runs a command there in the synced folder; returns output and exit code, or a terminal ID if still running |
+| `remote_agent` | Starts `claude`, `codex`, `gemini`, or `amp` there, headless with a prompt or interactive |
+| `remote_read`, `remote_send` | Read a terminal's screen, type text or keys into it |
+| `remote_open` | Opens a URL or file in that machine's browser or app |
+| `remote_list`, `remote_stop` | List and close the terminals these tools opened |
+
+**Anyone who can sync can run anything on the other machine, as you.** The portal admits only collaborators on the orb's thread, the same check the sync uses, and the sockets are owner-only (0600). Making the thread multiplayer gives its collaborators a shell on your machine.
+
+Rex comes from the Rex app on macOS (installed from its dmg; its server also shows you every terminal the orb opens) and from the Rex Linux server, installed without sudo, on Linux. orbsync starts the server with `rex server start` if none is running.
 
 ## Other transports
 
@@ -112,6 +144,7 @@ The other side can only write inside the synced directory. orbsync refuses incom
 
 ## Limits
 
+- Runs on macOS and Linux. On Windows, use WSL: the Rex tunnel uses Unix sockets.
 - Symlinks, empty directories and permission-only changes (`chmod`) are not synced.
 - Files over 2 GiB are skipped, with a log line.
 - Only the root `.gitignore` and `.orbsyncignore` are read; `.gitignore` files in subdirectories are not.

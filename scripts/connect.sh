@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run on your machine: install whatever is missing (Rust, the Amp CLI, orbsync), sign in
-# to Amp if needed, then sync DIR with the orb behind PORTAL. Safe to run again.
+# to Amp if needed, then sync DIR with the orb behind PORTAL and link both machines' Rex
+# servers, so agents on either side can drive the other. Safe to run again.
 #
 #   curl -fsSL https://raw.githubusercontent.com/c0utin/orbsync/main/scripts/connect.sh | sh -s -- PORTAL [DIR]
 set -eu
@@ -16,6 +17,26 @@ command -v amp >/dev/null || curl -fsSL https://ampcode.com/install.sh | bash
 amp portal login-url "$PORTAL" >/dev/null 2>&1 || amp login </dev/tty
 # Installs, or upgrades when main has moved on (a no-op when it has not).
 cargo install --locked --git https://github.com/c0utin/orbsync
+
+# Rex runs the terminals that the orb's agents open on this machine. On macOS it is the Rex
+# app, whose server also lets you watch them; on Linux, the server alone, without sudo.
+APP=Rex.app/Contents/Helpers/"Rex Server.rex"/Contents/MacOS/rex
+if ! command -v rex >/dev/null && [ ! -x "/Applications/$APP" ] &&
+    [ ! -x "$HOME/Applications/$APP" ] && [ ! -x "$HOME/.local/bin/rex" ]; then
+    if [ "$(uname -s)" = Darwin ]; then
+        TMP=$(mktemp -d)
+        curl -fsSL -o "$TMP/rex.dmg" https://blob.superlogical.com/download/rex-app/stable/latest.dmg
+        hdiutil attach -nobrowse -quiet -mountpoint "$TMP/mnt" "$TMP/rex.dmg"
+        ditto "$TMP/mnt/Rex.app" /Applications/Rex.app 2>/dev/null ||
+            ditto "$TMP/mnt/Rex.app" "$HOME/Applications/Rex.app"
+        hdiutil detach -quiet "$TMP/mnt"
+        rm -rf "$TMP"
+    else
+        curl -fsSL --compressed https://pkgs.superlogical.com/rex/install.sh | sh -s -- --user
+    fi
+fi
+# Gives Amp, Claude Code, and Codex on this machine the tools to drive the orb.
+orbsync agents
 
 mkdir -p "$DIR"
 exec orbsync connect --portal "$PORTAL" "$DIR"

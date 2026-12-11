@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use orbsync::{Conn, PeerId, ws};
+use orbsync::{Conn, PeerId, agents, mcp, tunnel, ws};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -47,6 +47,12 @@ enum Cli {
         #[arg(long, conflicts_with = "rex")]
         addr: Option<String>,
     },
+    /// Serve the other machine as MCP tools over stdio, through the Rex tunnel that
+    /// `serve` or `connect` keeps open on this machine.
+    Mcp,
+    /// Install the `remote-machine` skill and register `orbsync mcp` with the agents
+    /// on this machine (Amp, Claude Code, Codex). Safe to run again.
+    Agents,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -69,12 +75,21 @@ struct Server {
 }
 
 impl Server {
-    fn handle(&self, dir: &Path, stream: TcpStream, allow_any_websocket: bool) -> Result<()> {
+    fn handle(
+        &self,
+        dir: &Path,
+        stream: TcpStream,
+        allow_any_websocket: bool,
+        hub: &tunnel::Hub,
+    ) -> Result<()> {
         let stream = match ws::classify(&stream)? {
             ws::Kind::Raw => stream,
             ws::Kind::Junk => return Ok(()),
             ws::Kind::Http => match ws::accept(stream, !allow_any_websocket)? {
-                Some(s) => s,
+                Some((path, s)) => match hub.handle(&path, s)? {
+                    Some(s) => s,
+                    None => return Ok(()), // a Rex tunnel, already served
+                },
                 None => return Ok(()), // a plain page load
             },
         };
@@ -116,6 +131,8 @@ impl Server {
 
 fn main() -> Result<()> {
     match Cli::parse() {
+        Cli::Mcp => mcp::serve(),
+        Cli::Agents => agents::install(),
         Cli::Serve {
             dir,
             bind,
@@ -123,6 +140,12 @@ fn main() -> Result<()> {
         } => {
             let listener = TcpListener::bind(&bind).with_context(|| format!("listen on {bind}"))?;
             eprintln!("orbsync: serving {} on {bind}", dir.display());
+            let hub = tunnel::Hub::new(Arc::new(tunnel::local_rex));
+            if let Err(e) =
+                tunnel::write_dir(&dir).and_then(|()| hub.listen(&tunnel::peer_socket()))
+            {
+                eprintln!("orbsync: Rex tunnel off: {e:#}");
+            }
             let server = Arc::new(Server::default());
             for stream in listener.incoming() {
                 let stream = match stream {
@@ -132,9 +155,9 @@ fn main() -> Result<()> {
                         continue;
                     }
                 };
-                let (server, dir) = (server.clone(), dir.clone());
+                let (server, dir, hub) = (server.clone(), dir.clone(), hub.clone());
                 thread::spawn(move || {
-                    if let Err(e) = server.handle(&dir, stream, allow_any_websocket) {
+                    if let Err(e) = server.handle(&dir, stream, allow_any_websocket, &hub) {
                         eprintln!("orbsync: {e:#}");
                     }
                 });
@@ -159,11 +182,26 @@ fn main() -> Result<()> {
                 child: None,
             };
             let addr = addr.unwrap_or_else(|| format!("127.0.0.1:{local_port}"));
+            let dialer = Arc::new(match &portal {
+                Some(url) => ws::Dialer::portal(url),
+                None => ws::Dialer::addr(&addr),
+            });
+            let d = dialer.clone();
+            let res = tunnel::write_dir(&dir).and_then(|()| {
+                tunnel::client(
+                    Arc::new(move |path: &str| d.dial(path)),
+                    Arc::new(tunnel::local_rex),
+                    &tunnel::peer_socket(),
+                )
+            });
+            if let Err(e) = res {
+                eprintln!("orbsync: Rex tunnel off: {e:#}");
+            }
             let mut backoff = Duration::from_millis(100);
             loop {
                 tunnel.ensure()?;
                 let stream = match &portal {
-                    Some(url) => ws::connect_portal(url),
+                    Some(_) => dialer.dial("/"),
                     None => TcpStream::connect(&addr).map_err(Into::into),
                 };
                 match stream {

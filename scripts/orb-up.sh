@@ -16,6 +16,12 @@ command -v cargo >/dev/null || curl -fsSL https://sh.rustup.rs | sh -s -- -y --p
 [ -n "${ORBSYNC_BIN:-}" ] || cargo install --locked --git https://github.com/c0utin/orbsync
 BIN=${ORBSYNC_BIN:-$(command -v orbsync)}
 
+# Rex runs the terminals that your machine opens in the orb, and the orb's agents use it to
+# reach your machine. orbsync serve starts its server; this installs the CLI and agent tools.
+command -v rex >/dev/null ||
+    curl -fsSL --compressed https://pkgs.superlogical.com/rex/install.sh | sh -s -- --tarball
+"$BIN" agents
+
 # Single-quote for the service's shell, escaping any single quotes inside.
 q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
 
@@ -36,6 +42,8 @@ fi
 cat <<EOF
 orbsync is serving $DIR
 
-On your machine, run this; it installs what is missing, signs in to Amp, and syncs into ~/orbsync/$(basename "$DIR"):
+On your machine (macOS or Linux), run this; it installs what is missing (Rust, Amp, Rex,
+orbsync), signs in to Amp, syncs into ~/orbsync/$(basename "$DIR"), and links the two machines
+so agents on either side can run commands and harnesses on the other:
   curl -fsSL https://raw.githubusercontent.com/c0utin/orbsync/main/scripts/connect.sh | sh -s -- $URL ~/orbsync/$(basename "$DIR")
 EOF

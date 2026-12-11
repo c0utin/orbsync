@@ -1,6 +1,9 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::Once;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -252,7 +255,7 @@ fn websocket_both_directions_at_once() {
     let sa = a.clone();
     thread::spawn(move || {
         let stream = listener.accept()?.0;
-        let Some(stream) = orbsync::ws::accept(stream, true)? else {
+        let Some((_, stream)) = orbsync::ws::accept(stream, true)? else {
             anyhow::bail!("not a websocket")
         };
         orbsync::run_session(&sa, stream, true)
@@ -266,4 +269,87 @@ fn websocket_both_directions_at_once() {
                     == fs::read(b.join(format!("b{i}.bin"))).ok()
         })
     });
+}
+
+/// A stand-in for a Rex server: answers each line with `name: line`.
+fn fake_rex(path: &Path, name: &'static str) {
+    let l = UnixListener::bind(path).unwrap();
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            thread::spawn(move || {
+                let mut w = s.try_clone().unwrap();
+                for line in BufReader::new(s).lines().map_while(Result::ok) {
+                    writeln!(w, "{name}: {line}").unwrap();
+                }
+            });
+        }
+    });
+}
+
+fn ask(sock: &Path, msg: &str) -> String {
+    let mut s = UnixStream::connect(sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    writeln!(s, "{msg}").unwrap();
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).unwrap();
+    line.trim_end().to_owned()
+}
+
+/// Each side's peer.sock reaches the other side's Rex, both ways at once, over WebSockets.
+#[test]
+fn rex_tunnel_both_ways() {
+    let t = tempfile::tempdir().unwrap();
+    let p = |n: &str| t.path().join(n);
+    fake_rex(&p("orb-rex.sock"), "orb");
+    fake_rex(&p("laptop-rex.sock"), "laptop");
+
+    let orb_target = p("orb-rex.sock");
+    let hub = orbsync::tunnel::Hub::new(Arc::new(move || Ok(orb_target.clone())));
+    hub.listen(&p("orb-peer.sock")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let hub = hub.clone();
+            thread::spawn(move || {
+                if let Ok(Some((path, s))) = orbsync::ws::accept(stream, true) {
+                    let _ = hub.handle(&path, s);
+                }
+            });
+        }
+    });
+
+    let dialer = Arc::new(orbsync::ws::Dialer::addr(&addr));
+    let laptop_target = p("laptop-rex.sock");
+    orbsync::tunnel::client(
+        Arc::new(move |path: &str| dialer.dial(path)),
+        Arc::new(move || Ok(laptop_target.clone())),
+        &p("laptop-peer.sock"),
+    )
+    .unwrap();
+
+    // The laptop reaches the orb's Rex.
+    assert_eq!(ask(&p("laptop-peer.sock"), "hi"), "orb: hi");
+    // The orb reaches the laptop's Rex once the control channel is up.
+    wait_until("control channel", || {
+        UnixStream::connect(p("orb-peer.sock")).is_ok_and(|mut s| {
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            writeln!(s, "ping").is_ok() && {
+                let mut l = String::new();
+                BufReader::new(s).read_line(&mut l).is_ok() && l.trim_end() == "laptop: ping"
+            }
+        })
+    });
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let (o, l) = (p("orb-peer.sock"), p("laptop-peer.sock"));
+            thread::spawn(move || {
+                assert_eq!(ask(&o, &format!("o{i}")), format!("laptop: o{i}"));
+                assert_eq!(ask(&l, &format!("l{i}")), format!("orb: l{i}"));
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
 }
